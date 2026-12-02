@@ -112,6 +112,21 @@ export interface SDKCompactBoundaryMessage {
 }
 
 
+/**
+ * The error categories real Claude Code attaches to a failed assistant
+ * message (`entrypoints/sdk/coreSchemas.ts` — `isApiErrorMessage` messages
+ * carry exactly this enum). Hosts render the failure from it, so we classify
+ * pi's raw provider error into the same set.
+ */
+export type ApiErrorKind =
+  | "authentication_failed"
+  | "billing_error"
+  | "rate_limit"
+  | "invalid_request"
+  | "server_error"
+  | "unknown"
+  | "max_output_tokens";
+
 export interface SDKAssistantMessage {
   type: "assistant";
   parent_tool_use_id?: string | null;
@@ -128,8 +143,36 @@ export interface SDKAssistantMessage {
     };
     stop_reason?: string | null;
   };
+  /**
+   * Set on a message that represents a failed provider call (the assistant
+   * text is the `API Error: …` banner, not model output). Real Claude Code
+   * sets this so SDK consumers can tell an error turn from an empty one.
+   */
+  isApiErrorMessage?: boolean;
+  /** Present only with `isApiErrorMessage`. */
+  error?: ApiErrorKind;
   uuid?: string;
   session_id?: string;
+}
+
+/**
+ * A `system` message announcing a provider retry. hapi renders these as the
+ * "retrying" card (`web/src/chat/normalizeAgent.ts`), so this is the only
+ * chat-visible signal a host gets while pi backs off between attempts.
+ */
+export interface SDKSystemApiError {
+  type: "system";
+  subtype: "api_error";
+  session_id: string;
+  uuid: string;
+  /** 1-based retry counter. */
+  retryAttempt: number;
+  maxRetries: number;
+  error: ApiErrorKind;
+  /** Raw provider text, for hosts that show detail. */
+  errorMessage?: string;
+  /** True on the terminal message of a failed retry sequence. */
+  retryFailed?: boolean;
 }
 
 export type AssistantContentBlock =
@@ -167,6 +210,8 @@ export interface SDKResultMessage {
   modelUsage?: Record<string, SynthesizedModelUsage>;
   stop_reason?: string | null;
   terminal_reason?: string | null;
+  /** Present when `is_error`: the classified provider failure. */
+  error?: ApiErrorKind;
   uuid?: string;
   parent_tool_use_id?: string | null;
 }
@@ -222,8 +267,30 @@ export interface SDKStreamEvent {
   session_id: string;
 }
 
+/**
+ * A `tool_progress` message: a liveness ping for a tool call that is still
+ * running. Mirrors `SDKToolProgressMessageSchema` in Claude Code's
+ * `coreSchemas.ts`, which the real CLI emits every 30 s.
+ *
+ * Without it a long-running tool (a backgrounded `bash`, a slow build) is
+ * indistinguishable from a wedged session: the host has the `tool_use` but
+ * nothing after it until the tool finishes. `task_id` is present only for a
+ * backgrounded task.
+ */
+export interface SDKToolProgressMessage {
+  type: "tool_progress";
+  tool_use_id: string;
+  tool_name: string;
+  parent_tool_use_id: string | null;
+  elapsed_time_seconds: number;
+  task_id?: string;
+  uuid: string;
+  session_id: string;
+}
+
 export type SDKMessageOut =
   | SDKSystemMessage
+  | SDKSystemApiError
   | SDKCompactBoundaryMessage
   | SDKAssistantMessage
   | SDKUserMessage
@@ -231,6 +298,7 @@ export type SDKMessageOut =
   | SDKControlRequest
   | SDKControlResponse
   | SDKControlCancelRequest
+  | SDKToolProgressMessage
   | SDKStreamEvent;
 
 // =====================================================================
@@ -304,7 +372,14 @@ export function toAnthropicUsage(
   };
 }
 
-/** Map pi's `StopReason` to Claude's `stop_reason` values. */
+/**
+ * Map pi's `StopReason` to Claude's `stop_reason` values.
+ *
+ * A failed run is NOT a normal stop: real Claude Code leaves `stop_reason`
+ * null on the error message it injects (`isApiErrorMessage`), and only the
+ * `result` message carries `is_error`. Mapping `error`/`aborted` to
+ * `stop_sequence` made a failure look like a completed turn.
+ */
 export function toClaudeStopReason(
   reason:
     | "stop"
@@ -323,10 +398,59 @@ export function toClaudeStopReason(
       return "tool_use";
     case "error":
     case "aborted":
-      return "stop_sequence";
+      return null;
     default:
       return null;
   }
+}
+
+/** Claude Code's prefix for a provider-failure text block. */
+export const API_ERROR_MESSAGE_PREFIX = "API Error";
+
+/**
+ * Clear the per-turn failure latch. Call at the start of every host turn
+ * (including `/compact`) so one failed turn cannot mark later turn's results
+ * as errors.
+ */
+export function clearTurnError(state: TranslatorState): void {
+  state.emitter.errored = false;
+  state.emitter.apiError = undefined;
+}
+
+/**
+ * Classify a raw provider error string into Claude Code's error enum.
+ *
+ * Mirrors `categorizeRetryableAPIError` in Claude Code's
+ * `services/api/errors.ts`: 429 and any `overloaded_error` body are rate
+ * limits, 401/403 are auth failures, a status of 408+ is a server error, and
+ * anything else is `unknown`. Order matters — a 529 body says
+ * `overloaded_error`, so the overload check must precede the status check.
+ */
+export function classifyApiError(message: string): ApiErrorKind {
+  const text = message.toLowerCase();
+  if (text.includes("overloaded_error") || /\b529\b/.test(text)) return "rate_limit";
+  if (/\b429\b/.test(text) || text.includes("rate_limit")) return "rate_limit";
+  if (/\b40[13]\b/.test(text) || text.includes("authentication") || text.includes("unauthorized")) {
+    return "authentication_failed";
+  }
+  if (text.includes("credit balance") || text.includes("billing") || text.includes("quota")) {
+    return "billing_error";
+  }
+  if (/max_output_tokens|max tokens/i.test(message)) return "max_output_tokens";
+  const status = /(?:^|\D)(\d{3})(?:\D|$)/.exec(message);
+  if (status) {
+    const code = Number(status[1]);
+    if (code === 400 || code === 404 || code === 422) return "invalid_request";
+    if (code >= 500) return "server_error";
+  }
+  if (text.includes("invalid_request") || text.includes("bad request")) return "invalid_request";
+  return "unknown";
+}
+
+/** Render a provider error the way Claude Code shows it in the transcript. */
+export function formatApiErrorMessage(errorMessage: string): string {
+  const trimmed = errorMessage.trim();
+  return trimmed.length > 0 ? `${API_ERROR_MESSAGE_PREFIX}: ${trimmed}` : `${API_ERROR_MESSAGE_PREFIX}: unknown error`;
 }
 
 /**
@@ -670,6 +794,14 @@ export interface EmitterContext extends OutputEmitter {
    * state-creation time.
    */
   includePartialMessages: boolean;
+  /**
+   * Set when a provider call failed (assistant `stopReason: "error"` or a
+   * failed retry sequence). The entry orchestrator folds this into
+   * `result.is_error`, so a turn that died on a 429 cannot report success.
+   */
+  errored: boolean;
+  /** Last classified provider error, surfaced on the `result` message. */
+  apiError?: ApiErrorKind;
 }
 
 export interface TranslatorDeps {
@@ -702,7 +834,30 @@ export interface TranslatorState {
   /** A wire query spans retries and model turns until final settlement. */
   queryActive: boolean;
   numTurns: number;
+  /**
+   * How many retry attempts pi said it would make. `auto_retry_end` does not
+   * carry `maxAttempts`, so we remember it to render "attempt N of M".
+   */
+  retryMaxAttempts?: number;
+  /** Running tool calls, keyed by tool-call id, for `tool_progress` pings. */
+  runningTools: Map<string, RunningTool>;
 }
+
+/** Bookkeeping for a tool call that has started and not yet ended. */
+export interface RunningTool {
+  toolCallId: string;
+  toolName: string;
+  startedAtMs: number;
+  /** Background task id, when the tool reported one (e.g. picc-bash). */
+  taskId?: string;
+}
+
+/**
+ * How often to emit a `tool_progress` ping for a still-running tool. Real
+ * Claude Code uses 30 s; matching it keeps the host's staleness heuristics
+ * (`hapi` and T3 both render from these) calibrated the same way.
+ */
+export const TOOL_PROGRESS_INTERVAL_MS = 30_000;
 
 export function createTranslatorState(deps: TranslatorDeps): TranslatorState {
   const startedAtMs = Date.now();
@@ -719,6 +874,8 @@ export function createTranslatorState(deps: TranslatorDeps): TranslatorState {
     lastFlushedText: "",
     pendingSynthesis: undefined,
     includePartialMessages: deps.includePartialMessages ?? false,
+    errored: false,
+    apiError: undefined,
   };
 
   return {
@@ -727,6 +884,7 @@ export function createTranslatorState(deps: TranslatorDeps): TranslatorState {
     initEmitted: false,
     queryActive: false,
     numTurns: 0,
+    runningTools: new Map(),
   };
 }
 
@@ -935,18 +1093,42 @@ export function handleAgentEvent(
 
     case "message_end": {
       const message = event.message;
+      if (message.role === "custom") {
+        // An extension-authored transcript message (`pi.sendMessage`). This is
+        // how picc-bash reports a background task's completion — the only
+        // channel a headless host renders, since `ctx.ui.notify` is a no-op
+        // here. Surface it as a `user` message carrying `tool_result`-shaped
+        // text so hapi/T3 show it in the conversation instead of dropping it.
+        emitExtensionMessage(state, message as unknown as CustomMessageLike);
+        return undefined;
+      }
       if (message.role !== "assistant") return undefined;
       const buf = state.bufs.get(String(message.timestamp));
       if (!buf) return undefined;
       const content = flushAssistantBuffer(buf);
-      // Empty buffer (pure thinking) → still emit a sentinel empty
-      // assistant message because hapi listens for it (it's a "no-text"
-      // path through the reducer). We use a placeholder text block so
-      // downstream consumers don't choke on no-content messages.
-      if (content.length === 0) {
+      const assistant = message as unknown as AssistantMessage;
+      // A failed provider call arrives as an assistant message with an empty
+      // `content` and the reason in `errorMessage`. Rendering that as an empty
+      // text block made a 429 look like a successful empty turn; instead we
+      // surface it the way Claude Code does (`API Error: …`) and flag the
+      // message so hosts can render an error card.
+      //
+      // Only `stopReason: "error"` is a provider failure. `"aborted"` is the
+      // host interrupting (or `/compact` aborting) the turn — a normal
+      // lifecycle event whose `errorMessage` is an abort reason, not an API
+      // error, so it keeps the empty-content path.
+      const failed = assistant.stopReason === "error";
+      const failureText = failed ? formatApiErrorMessage(assistant.errorMessage ?? "") : undefined;
+      if (failureText !== undefined) {
+        content.length = 0;
+        content.push({ type: "text", text: failureText });
+      } else if (content.length === 0) {
+        // Empty buffer (pure thinking) → still emit a sentinel empty
+        // assistant message because hapi listens for it (it's a "no-text"
+        // path through the reducer). We use a placeholder text block so
+        // downstream consumers don't choke on no-content messages.
         content.push({ type: "text", text: "" });
       }
-      const assistant = message as unknown as AssistantMessage;
       // Close any still-open text/thinking blocks and finish the stream
       // (message_delta carries stop_reason + running output tokens, then
       // message_stop). Emitted before the assembled `assistant` so partials
@@ -962,11 +1144,25 @@ export function handleAgentEvent(
           model: assistant.model,
           content,
           usage: toAnthropicUsage(assistant.usage),
-          stop_reason: toClaudeStopReason(assistant.stopReason),
+          stop_reason: stopReason,
         },
         uuid: randomUUID(),
         session_id: state.emitter.sessionId,
       };
+      if (failureText !== undefined) {
+        assistantMsg.isApiErrorMessage = true;
+        assistantMsg.error = classifyApiError(assistant.errorMessage ?? "");
+        // Latch it for the turn's `result`: the error message may be the last
+        // thing that happens, and a host reading only `result` must still see
+        // `is_error: true`.
+        state.emitter.errored = true;
+        state.emitter.apiError = assistantMsg.error;
+      } else {
+        // The provider recovered (a retry succeeded). Clearing the latch here
+        // keeps the *latest* provider call authoritative, so a turn that had
+        // one failed attempt and then succeeded reports success.
+        clearTurnError(state);
+      }
       state.emitter.emit(assistantMsg);
       state.emitter.lastFlushedText = content
         .filter((b) => b.type === "text")
@@ -976,7 +1172,48 @@ export function handleAgentEvent(
       return undefined;
     }
 
+    case "auto_retry_start":
+    case "auto_retry_end": {
+      // pi retries a failed provider call internally (3 attempts by default).
+      // Without translating these the host sees nothing until the retries are
+      // exhausted — a silent multi-second stall. hapi's chat reducer renders
+      // `system/api_error` as a retry card, so this is the visible channel.
+      //
+      // `auto_retry_end` also fires with `success: true` when a later attempt
+      // recovered; that is not an error, so it emits nothing (the successful
+      // assistant message that triggered it is the visible signal).
+      const failed = event.type === "auto_retry_end" && !event.success;
+      // `auto_retry_end` carries no maxAttempts, so read the remembered value
+      // BEFORE this transition clears it.
+      const maxRetries = event.type === "auto_retry_start"
+        ? event.maxAttempts
+        : (state.retryMaxAttempts ?? event.attempt);
+      state.retryMaxAttempts = event.type === "auto_retry_start" ? event.maxAttempts : undefined;
+      if (event.type === "auto_retry_end" && event.success) return undefined;
+      const errorMessage = event.type === "auto_retry_start"
+        ? event.errorMessage
+        : event.finalError ?? "";
+      const payload: SDKSystemApiError = {
+        type: "system",
+        subtype: "api_error",
+        session_id: state.emitter.sessionId,
+        uuid: randomUUID(),
+        retryAttempt: event.attempt,
+        maxRetries,
+        error: classifyApiError(errorMessage),
+        errorMessage,
+      };
+      if (failed) payload.retryFailed = true;
+      state.emitter.emit(payload);
+      state.emitter.apiError = classifyApiError(errorMessage);
+      if (failed) state.emitter.errored = true;
+      return undefined;
+    }
+
     case "tool_execution_end": {
+      // The tool is done: stop pinging it. (The result message below is what
+      // actually settles the host's card.)
+      state.runningTools.delete(event.toolCallId);
       // Claude stream-json represents a completed tool execution as a user
       // message containing a `tool_result` block. hapi's timeline reducer
       // matches this block's tool_use_id to the prior assistant `tool_use`
@@ -1012,14 +1249,115 @@ export function handleAgentEvent(
     }
 
     case "tool_execution_start":
-    case "tool_execution_update":
-      // The tool_use has already been streamed from the preceding assistant
-      // message. Partial tool output is not part of Claude's assembled SDK
-      // conversation message protocol.
+    case "tool_execution_update": {
+      // The `tool_use` block itself was already streamed from the preceding
+      // assistant message. What the host lacks is any sign of life while the
+      // tool runs, so we track the call and let `emitToolProgress` (driven by
+      // a timer in the entry orchestrator) publish periodic pings.
+      const running: RunningTool = {
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        startedAtMs: Date.now(),
+      };
+      // picc-bash reports a background task id in its partial result; carry it
+      // through so the host can correlate the ping with the task.
+      const partial = event.type === "tool_execution_update" ? event.partialResult : undefined;
+      const taskId = extractTaskId(partial);
+      if (taskId !== undefined) running.taskId = taskId;
+      state.runningTools.set(event.toolCallId, running);
       return undefined;
+    }
   }
 
   return undefined;
+}
+
+/**
+ * Pull a background task id out of a tool's partial result, if it has one.
+ * picc-bash reports `{ backgroundTaskId }` in its `details`; other tools may
+ * report nothing, which is fine — `task_id` is optional on the wire.
+ */
+function extractTaskId(partialResult: unknown): string | undefined {
+  if (!partialResult || typeof partialResult !== "object") return undefined;
+  const details = (partialResult as { details?: unknown }).details;
+  const fromDetails = (details as { backgroundTaskId?: unknown } | undefined)?.backgroundTaskId;
+  if (typeof fromDetails === "string" && fromDetails.length > 0) return fromDetails;
+  const direct = (partialResult as { backgroundTaskId?: unknown }).backgroundTaskId;
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  return undefined;
+}
+
+/**
+ * Emit one `tool_progress` message per still-running tool.
+ *
+ * Called on a timer by the entry orchestrator. Returns the number of pings
+ * emitted so the caller can decide whether to keep the timer alive.
+ */
+export function emitToolProgress(state: TranslatorState, now = Date.now()): number {
+  let emitted = 0;
+  for (const tool of state.runningTools.values()) {
+    const msg: SDKToolProgressMessage = {
+      type: "tool_progress",
+      tool_use_id: tool.toolCallId,
+      tool_name: toClaudeToolName(tool.toolName),
+      parent_tool_use_id: null,
+      elapsed_time_seconds: Math.max(0, Math.round((now - tool.startedAtMs) / 1000)),
+      uuid: randomUUID(),
+      session_id: state.emitter.sessionId,
+    };
+    if (tool.taskId !== undefined) msg.task_id = tool.taskId;
+    state.emitter.emit(msg);
+    emitted += 1;
+  }
+  return emitted;
+}
+
+/**
+ * An extension-authored transcript message (`pi.sendMessage`).
+ *
+ * pi emits `message_start`/`message_end` for these just like real messages, but
+ * with `role: "custom"`. Without translation they are silently dropped, which
+ * is why a background task's completion never appeared on the wire.
+ */
+interface CustomMessageLike {
+  role: "custom";
+  customType?: string;
+  content: string | Array<{ type?: string; text?: unknown }>;
+  display?: boolean;
+  details?: unknown;
+  timestamp?: number;
+}
+
+/**
+ * Emit an extension message as a Claude `user` message.
+ *
+ * A `user` message is the closest wire equivalent: every host renders it in the
+ * transcript, and it gives the model something to react to on its next turn.
+ * `customType`/`details` ride along so a host that cares (or a test) can tell
+ * an extension notice from a real user turn.
+ */
+export function emitExtensionMessage(state: TranslatorState, message: CustomMessageLike): void {
+  const text = typeof message.content === "string"
+    ? message.content
+    : Array.isArray(message.content)
+      ? message.content
+          .filter((part) => part?.type === "text")
+          .map((part) => (typeof part.text === "string" ? part.text : String(part.text ?? "")))
+          .join("\n")
+      : "";
+  if (text.trim().length === 0) return;
+  const out: SDKUserMessage = {
+    type: "user",
+    parent_tool_use_id: null,
+    message: { role: "user", content: [{ type: "text", text }] },
+    uuid: randomUUID(),
+    session_id: state.emitter.sessionId,
+  };
+  // Preserve the extension metadata so hosts can distinguish these.
+  if (message.customType !== undefined) {
+    (out as SDKUserMessage & { custom_type?: string }).custom_type = message.customType;
+  }
+  state.emitter.emit(out);
 }
 
 /**
@@ -1033,11 +1371,15 @@ export function emitResult(
   isError: boolean,
   errorMaxTurns: boolean,
 ): void {
+  // A provider failure recorded during the turn (e.g. an exhausted retry
+  // sequence) must make the result an error even when the caller did not flag
+  // one, otherwise a 429 ends the turn as `success`.
+  const failed = isError || state.emitter.errored;
   const result: SDKResultMessage = {
     type: "result",
     subtype: errorMaxTurns
       ? "error_max_turns"
-      : isError
+      : failed
         ? "error_during_execution"
         : "success",
     result: state.emitter.lastFlushedText || undefined,
@@ -1053,15 +1395,21 @@ export function emitResult(
     total_cost_usd: synthesis.total_cost_usd,
     duration_ms: synthesis.duration_ms,
     duration_api_ms: synthesis.duration_api_ms,
-    is_error: isError,
+    is_error: failed,
     session_id: sessionId,
     modelUsage: synthesis.modelUsage as unknown as SDKResultMessage["modelUsage"],
-    stop_reason: errorMaxTurns ? "max_turns" : isError ? "stop_sequence" : "end_turn",
+    // Real Claude Code reports `stop_reason: null` on an error result; the
+    // failure is carried by `is_error` / `subtype`, not the stop reason.
+    stop_reason: errorMaxTurns ? "max_turns" : failed ? null : "end_turn",
     terminal_reason: null,
     uuid: randomUUID(),
     parent_tool_use_id: null,
   };
+  if (failed && state.emitter.apiError !== undefined) {
+    result.error = state.emitter.apiError;
+  }
   state.queryActive = false;
+  state.emitter.errored = false;
   state.emitter.emit(result);
 }
 

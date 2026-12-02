@@ -30,6 +30,13 @@ import {
 
 const SHIM_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
+/**
+ * `bin/claude.exe` is a build artifact (`scripts/build-exe.mjs`) and is
+ * gitignored, so a fresh clone has no Windows launcher to install. Tests that
+ * need it skip rather than fail.
+ */
+const HAS_WINDOWS_LAUNCHER = existsSync(join(SHIM_ROOT, "bin", "claude.exe"));
+
 async function test(name, fn) {
   try {
     await fn();
@@ -100,6 +107,10 @@ await test("uses the bundled version when no release cache exists", async () => 
 });
 
 await test("installs Windows launcher and release cache without PATH", async () => {
+  if (!HAS_WINDOWS_LAUNCHER) {
+    process.stdout.write("skip (bin/claude.exe not built; run scripts/build-exe.mjs)\n");
+    return;
+  }
   await withTempDir(async (dir) => {
     const agentDir = join(dir, "agent");
     const logs = [];

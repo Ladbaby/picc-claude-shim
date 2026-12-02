@@ -300,7 +300,11 @@ await test("standalone shim starts without MODULE_NOT_FOUND (no typebox in scope
     // unresolvable by walk-up — exactly the reported failure mode.
     const shimCopy = join(dir, "picc-claude-shim");
     mkdirSync(join(shimCopy, "node_modules"), { recursive: true });
-    for (const entry of ["bin", "src", "package.json", "installer-lib.mjs", "claude-code-version.json"]) {
+    // `claude-code-version.json` is a postinstall artifact and is gitignored,
+    // so only copy it when present (a fresh clone has no cache).
+    const entries = ["bin", "src", "package.json", "installer-lib.mjs"];
+    if (existsSync(join(SHIM_ROOT, "claude-code-version.json"))) entries.push("claude-code-version.json");
+    for (const entry of entries) {
       cpSync(join(SHIM_ROOT, entry), join(shimCopy, entry), { recursive: true });
     }
     cpSync(join(SHIM_ROOT, "node_modules", "jiti"), join(shimCopy, "node_modules", "jiti"), {

@@ -40,12 +40,17 @@ import {
 import {
   type PendingPermission,
   type TranslatorState,
+  TOOL_PROGRESS_INTERVAL_MS,
+  classifyApiError,
+  clearTurnError,
   createTranslatorState,
   emitCompactBoundary,
   emitControlRequest,
   emitResult,
   emitSystemInit,
   emitQueryInit,
+  emitToolProgress,
+  formatApiErrorMessage,
   handleAgentEvent as translateAgentEvent,
   handleClaudeInput,
   respondControlRequest,
@@ -94,6 +99,50 @@ export function computeGateOpen(
   permissionMode: ClaudePermissionMode | undefined,
 ): boolean {
   return permissionMode !== "bypassPermissions";
+}
+
+/**
+ * How long the process waits, after the host closes stdin, for an in-flight
+ * turn to unwind before giving up and exiting anyway.
+ */
+export const EXIT_GRACE_MS = 10_000;
+
+/**
+ * The exit gate: may the process shut down yet?
+ *
+ * While stdin is open the answer is always "no" — a real Claude Code process
+ * lives exactly as long as its stdin does. Once stdin closes we wait for the
+ * running turn to settle, but bounded: `agentActive` is cleared by an event
+ * from pi, and an event that never arrives must not make the process
+ * unkillable (see HANDOFF bug 2b).
+ *
+ * Exported as a pure function so the gate can be unit-tested without a live
+ * model.
+ */
+export function resolveExitGate(s: {
+  stdinClosed: boolean;
+  stdinClosedAtMs: number;
+  now: number;
+  sessionBuilt: boolean;
+  agentActive: boolean;
+}): boolean {
+  if (!s.stdinClosed) return false;
+  if (!s.sessionBuilt || !s.agentActive) return true;
+  return s.now - s.stdinClosedAtMs >= EXIT_GRACE_MS;
+}
+
+/**
+ * Whether an `agent_settled` event should also emit the turn's `result`.
+ *
+ * `agent_settled` fires exactly once per run, and pi's `compact()` aborts any
+ * in-flight run — so a `/compact` arriving mid-turn makes that settle event
+ * the run's *only* one. It must still clear `agentActive` (the gate depends on
+ * it), but it must not emit a result: the `/compact` path owns its own.
+ *
+ * Exported so the regression test can pin the rule that HANDOFF bug 2b broke.
+ */
+export function shouldEmitTurnResult(agentActive: boolean, compactInFlight: boolean): boolean {
+  return agentActive && !compactInFlight;
 }
 
 function resolveCwd(): string {
@@ -174,9 +223,18 @@ async function runJsonMode(opts: ClaudeShimOptions, cwd: string): Promise<number
 
   const { session } = buildResult.value;
   let finalText = "";
+  /** Provider failure text, if the run died on an API error (see bug 1). */
+  let apiError: string | undefined;
   session.subscribe((event: AgentSessionEvent) => {
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       finalText += event.assistantMessageEvent.delta;
+    }
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      const message = event.message as {
+        stopReason?: string;
+        errorMessage?: string;
+      };
+      if (message.stopReason === "error") apiError = message.errorMessage ?? "unknown error";
     }
   });
 
@@ -186,25 +244,49 @@ async function runJsonMode(opts: ClaudeShimOptions, cwd: string): Promise<number
     await waitForAgentSettle(session);
   } catch (e) {
     process.stderr.write(`pi-claude-shim: session failed: ${(e as Error).message}\n`);
+    apiError ??= (e as Error).message;
     exitCode = 1;
   }
+
+  // A provider failure must not be reported as a successful empty answer:
+  // t3code reads `is_error` to decide whether to retry the text generation.
+  if (apiError !== undefined) exitCode = 1;
 
   const sessionId = session.sessionId;
   const startedAtMs = Date.now();
 
   if (opts.jsonSchema !== undefined) {
-    const structured = extractStructuredOutput(finalText, opts.jsonSchema);
-    process.stdout.write(JSON.stringify({ structured_output: structured }) + "\n");
+    if (apiError !== undefined) {
+      // With a schema, callers only read `structured_output`, so a silent
+      // fallback would look like a valid (empty) answer. Emit an error result
+      // instead and let the non-zero exit code carry the failure.
+      process.stdout.write(
+        JSON.stringify({
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          error: classifyApiError(apiError),
+          result: formatApiErrorMessage(apiError),
+          session_id: sessionId,
+          num_turns: 1,
+          duration_ms: Date.now() - startedAtMs,
+        }) + "\n",
+      );
+    } else {
+      const structured = extractStructuredOutput(finalText, opts.jsonSchema);
+      process.stdout.write(JSON.stringify({ structured_output: structured }) + "\n");
+    }
   } else {
     // Plain json: a single Claude `result` message (the shape the CLI's
     // non-streaming `--output-format json` produces).
     const result = {
       type: "result",
-      subtype: "success",
-      result: finalText,
+      subtype: exitCode !== 0 ? "error_during_execution" : "success",
+      result: apiError !== undefined ? formatApiErrorMessage(apiError) : finalText,
       session_id: sessionId,
       num_turns: 1,
       is_error: exitCode !== 0,
+      ...(apiError !== undefined ? { error: classifyApiError(apiError) } : {}),
       duration_ms: Date.now() - startedAtMs,
     };
     process.stdout.write(JSON.stringify(result) + "\n");
@@ -334,6 +416,11 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
   /** Counts per-turn `result` messages emitted; a zero means no completed run. */
   let turnResultsEmitted = 0;
   let buildPromise: Promise<void> | null = null;
+  /**
+   * Set when the turn failed and the failure must surface as
+   * `result.is_error`. Two sources: a failed `prompt()` (below) and any
+   * provider error the translator classified (`state.emitter.errored`).
+   */
   let runErrored = false;
   let firstMessage = true;
   /**
@@ -406,6 +493,9 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
       const stats =
         typeof s.getSessionStats === "function" ? s.getSessionStats() : undefined;
       const synthesis = synthesizeUsageAndCost(stats, sessionStartMs, sessionModelId);
+      // A provider failure the translator classified (exhausted retries, or an
+      // error-stop assistant message) must reach `result.is_error` even if the
+      // prompt promise resolved normally.
       emitResult(state, synthesis, wireSessionId, runErrored, false);
       turnResultsEmitted += 1;
     };
@@ -453,9 +543,8 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
         // compaction and a continuation. `agent_settled` is pi's definitive
         // signal that the prompt and every compact/retry have finished.
         //
-        // A host-side `/compact` explicitly owns its result and aborts any
-        // running agent operation first, so keep that abort out of this turn.
-        if (compactInFlight) agentActive = false;
+        // A host-side `/compact` explicitly owns its result, so we do not emit
+        // one here — but the run is over either way (see agent_settled).
         if (sessionFile) {
           appendSessionEntry(sessionFile, {
             kind: "system",
@@ -467,10 +556,16 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
         return;
       }
       if (event.type === "agent_settled") {
-        if (agentActive && !compactInFlight) {
-          agentActive = false;
-          emitTurnResult();
-        }
+        // Clear unconditionally. `agent_settled` fires exactly once per run,
+        // and pi's `compact()` aborts any in-flight run — so a `/compact`
+        // arriving mid-turn makes this the *only* settle event for that turn.
+        // Guarding it on `!compactInFlight` swallowed that event and left
+        // `agentActive` true forever, which wedged the exit gate (§2b). The
+        // `/compact` path emits its own result, so skipping `emitTurnResult`
+        // is still correct — only the flag must always be cleared.
+        const emit = shouldEmitTurnResult(agentActive, compactInFlight);
+        agentActive = false;
+        if (emit) emitTurnResult();
         return;
       }
       if (event.type === "message_end" && sessionFile) {
@@ -542,6 +637,9 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
       await modeSync.barrier();
       if (!session) return;
       compactInFlight = true; // guard the agent_end handler against the abort() inside compact()
+      // A compaction is its own turn: a failure latched by the interrupted
+      // run must not turn a successful compaction's result into an error.
+      clearTurnError(state);
       sessionModelId = describeModelId(session);
       emitQueryInit(state, wireSessionId, {
         cwd,
@@ -646,6 +744,7 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
           // A later user turn after an interrupt is a fresh run.
           cancellationRequested = false;
           cancellationPromise = null;
+          clearTurnError(state);
           // Host-side `/compact`: run a real pi compaction and emit the
           // compact_boundary + result the host settles on — do NOT forward it
           // to pi as a prompt (that would be answered as prose, not compact).
@@ -697,28 +796,46 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
     }
   });
 
+  // 5b. Liveness pings for long-running tools. Real Claude Code emits
+  //     `tool_progress` every 30 s; without it a backgrounded `bash` or a slow
+  //     build is indistinguishable from a wedged session, because the host has
+  //     the `tool_use` and then silence until the tool finishes. The timer is
+  //     unref'd so it can never hold the process open on its own.
+  const toolProgressTimer = setInterval(() => {
+    emitToolProgress(state);
+  }, TOOL_PROGRESS_INTERVAL_MS);
+  toolProgressTimer.unref?.();
+
   let stdinClosed = false;
+  let stdinClosedAtMs = 0;
   rl.on("close", () => {
     stdinClosed = true;
+    stdinClosedAtMs = Date.now();
     modeSync.close();
     modeLifetime.abort();
     void cancelActiveRun();
   });
 
   // 6. Keep the process alive until T3 closes stdin AND no turn is running.
-  //    There is deliberately NO arbitrary lifetime cap: a real Claude Code
-  //    process lives as long as its stdin is open, and a single turn can run
-  //    far past 90s when it drives background subagents (which arrive as
-  //    follow-up runs). T3 tears the session down by closing stdin.
+  //    There is deliberately NO arbitrary lifetime cap while stdin is open: a
+  //    real Claude Code process lives as long as its stdin is open, and a
+  //    single turn can run far past 90s when it drives background subagents.
+  //    T3 tears the session down by closing stdin.
+  //
+  //    Once stdin IS closed we still wait for the turn to unwind, but only
+  //    within a bounded grace period. `agentActive` is cleared by an event
+  //    from pi; if that event is ever missed (a lost `agent_settled`, a
+  //    wedged abort) an unbounded wait turns "the host closed stdin" into a
+  //    process that can only be SIGKILLed.
   await new Promise<void>((resolve) => {
     const interval = setInterval(() => {
-      if (stdinClosed && (!sessionBuilt || !agentActive)) {
+      if (resolveExitGate({ stdinClosed, stdinClosedAtMs, now: Date.now(), sessionBuilt, agentActive })) {
         clearInterval(interval);
         resolve();
       }
     }, 25);
     // Resolve immediately if stdin is already closed and nothing to do.
-    if (stdinClosed && !sessionBuilt) {
+    if (resolveExitGate({ stdinClosed, stdinClosedAtMs, now: Date.now(), sessionBuilt, agentActive })) {
       clearInterval(interval);
       resolve();
     }
@@ -739,6 +856,7 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
 
   // 8. Cleanup. Tell extensions the session is ending before disposal so
   // picc-subagents can abort background/queued agents via session_shutdown.
+  clearInterval(toolProgressTimer);
   rl.close();
   if (sRef) {
     try {

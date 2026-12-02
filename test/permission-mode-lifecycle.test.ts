@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,14 @@ import { createAgentSession, createEventBus, DefaultResourceLoader, ModelRuntime
 import { applyHostMode, PermissionModeSync } from "../src/permission-mode-sync.js";
 
 export async function run(): Promise<void> {
+  const extensionPath = resolve(dirname(fileURLToPath(import.meta.url)), "../../picc-permission-modes/index.ts");
+  // This test drives the real picc-permission-modes extension, which lives in
+  // a sibling checkout. A standalone clone of this package must not fail the
+  // whole suite because that checkout is absent.
+  if (!existsSync(extensionPath)) {
+    process.stdout.write(`skip (sibling extension not checked out: ${extensionPath})\n`);
+    return;
+  }
   const temp = mkdtempSync(join(tmpdir(), "picc-mode-lifecycle-"));
   const oldConfig = process.env.PICC_PERMISSION_MODES_CONFIG_PATH;
   const oldMode = process.env.PICC_PERMISSION_MODE;
@@ -15,7 +23,6 @@ export async function run(): Promise<void> {
   writeFileSync(process.env.PICC_PERMISSION_MODES_CONFIG_PATH, "{}");
   const events = createEventBus();
   const settings = SettingsManager.inMemory({});
-  const extensionPath = resolve(dirname(fileURLToPath(import.meta.url)), "../../picc-permission-modes/index.ts");
   const loader = new DefaultResourceLoader({ cwd: temp, agentDir: temp, settingsManager: settings,
     eventBus: events, additionalExtensionPaths: [extensionPath], noSkills: true, noThemes: true,
     noPromptTemplates: true, noContextFiles: true,

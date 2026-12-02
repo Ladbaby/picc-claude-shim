@@ -265,7 +265,9 @@ assertEq(
   "result uuid present",
 );
 
-// 7. Error result: isError flips subtype to error_during_execution.
+// 7. Error result: isError flips subtype to error_during_execution, and the
+//    stop_reason is null — real Claude Code does not report a normal stop
+//    reason for a failed turn (HANDOFF bug 1).
 col.lines = [];
 emitResult(state, synth, "session-1", true, false);
 const errResult = col.messages().find((m) => m.type === "result")!;
@@ -276,8 +278,13 @@ assertEq(
 );
 assertEq(
   (errResult as { stop_reason?: string | null }).stop_reason,
-  "stop_sequence",
-  "error result stop_reason",
+  null,
+  "error result stop_reason is null",
+);
+assertEq(
+  (errResult as { is_error: boolean }).is_error,
+  true,
+  "error result is_error",
 );
 
 // 8. control_request output shape.

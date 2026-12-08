@@ -22,6 +22,7 @@ const tests = [
   "host-tools.test.ts",
   "permission-mode-sync.test.ts",
   "permission-mode-lifecycle.test.ts",
+  "extension-lifecycle.test.ts",
   "translator.test.ts",
   "translator-out.test.ts",
   "query-init.test.ts",

@@ -24,6 +24,7 @@ import {
   SettingsManager,
   type AgentSession,
   type AgentSessionEvent,
+  type EventBus,
 } from "@earendil-works/pi-coding-agent";
 import {
   effortToThinkingLevel,
@@ -63,7 +64,7 @@ import {
   type AskUserQuestionHost,
 } from "./ask-user-question.js";
 import { requestHostTool, type HostDecision } from "./host-tools.js";
-import { applyHostMode, PermissionModeSync } from "./permission-mode-sync.js";
+import { applyHostMode, applyHostModeIfPresent, PermissionModeSync } from "./permission-mode-sync.js";
 import { synthesizeUsageAndCost } from "./cost.js";
 import { extractStructuredOutput } from "./structured-output.js";
 import { resolveSkillExpansion } from "./skills.js";
@@ -952,14 +953,15 @@ async function buildPiSession(
     const ap = opts.appendSystemPrompt;
     loaderOptions.appendSystemPromptOverride = (base) => [...base, ap];
   }
-  // T3 / headless path: pi only fires `session_start` from `bindExtensions`,
-  // which the shim never calls (it builds the session via `createAgentSession`
-  // directly). So the picc-permission-modes extension's `onSessionStart`
-  // (where it would learn the permission mode from a flag) never runs, and its
-  // gate would stay on "default" — auto-rejecting every non-allow tool call
-  // even when the host selected "Full access". The extension's register
-  // function DOES run during `loader.reload()` below, so we hand it the mode
-  // through an env var that it reads at register time.
+  // picc-permission-modes learns the host's permission mode from an
+  // `--permission-mode` flag, which an extension reads through
+  // `pi.getFlag("permission-mode")`. The shim parses its argv itself and never
+  // feeds pi's flag system, so that flag is always unset here. The extension
+  // reads this env var at register time (before `loader.reload()` hands it to
+  // the session) so its gate starts in the mode the host actually selected,
+  // instead of "default" — which auto-rejects every non-allow tool call even
+  // when the host chose "Full access". `session_start` re-applies the mode
+  // authoritatively once extensions are bound (see `bindExtensions` below).
   if (opts.permissionMode) {
     process.env.PICC_PERMISSION_MODE = opts.permissionMode;
   }
@@ -1024,12 +1026,11 @@ async function buildPiSession(
     }
 
     const { session } = await createAgentSession(createOpts);
-    if (planHost) {
-      eventBus.on("picc:plan-host:capability", (data) => {
-        const probe = data as { sessionId: string; available: boolean };
-        if (probe.sessionId === session.sessionId) probe.available = true;
-      });
-    }
+    await bindSessionToHost(session, eventBus, {
+      planHost: planHost !== undefined,
+      ...(opts.permissionMode !== undefined ? { permissionMode: opts.permissionMode } : {}),
+    });
+
     return { ok: true, value: {
       session,
       setPermissionMode: (mode, signal) => {
@@ -1043,6 +1044,79 @@ async function buildPiSession(
       ok: false,
       error: `failed to create pi session: ${(e as Error).message}`,
     };
+  }
+}
+
+/**
+ * Bring a freshly-created `AgentSession` to life for a host-driven session.
+ *
+ * pi emits `session_start` from exactly one place —
+ * `AgentSession.bindExtensions()` — and `createAgentSession()` does not call
+ * it. A shim that skipped this call left every extension lifecycle handler
+ * dead: picc-loop never armed its cron scheduler, picc-subagents never
+ * registered its RPC handlers, and picc-bash / picc-goal / picc-edit /
+ * picc-tasks never initialized. That was the "picc-loop does not fire in hapi"
+ * bug.
+ *
+ * Extracted and exported so the regression test drives this exact code path
+ * instead of a paraphrase of it.
+ */
+export async function bindSessionToHost(
+  session: AgentSession,
+  eventBus: EventBus,
+  options: {
+    /** Register the plan-host capability probe for this session. */
+    planHost: boolean;
+    /** Host-selected permission mode to reassert after `session_start`. */
+    permissionMode?: ClaudePermissionMode;
+    /** Sink for `bindExtensions` errors; defaults to stderr. */
+    onExtensionError?: (error: { extensionPath: string; event: string; error: string }) => void;
+  },
+): Promise<void> {
+  const { planHost, permissionMode } = options;
+  // The capability probe must answer before anything drives a permission mode
+  // through the host bridge: `bindExtensions` below emits `session_start`,
+  // whose handlers consult it (picc-permission-modes answers a mode request
+  // only for a session the host advertises as reachable).
+  if (planHost) {
+    eventBus.on("picc:plan-host:capability", (data) => {
+      const probe = data as { sessionId: string; available: boolean };
+      if (probe.sessionId === session.sessionId) probe.available = true;
+    });
+  }
+
+  // Mode "rpc": the shim is a long-lived, bidirectional host bridge (the host
+  // pushes turns and control requests on stdin, reads events on stdout), which
+  // is pi's rpc mode semantically — not one-shot `print`. Extensions gate
+  // terminal-only UI on `ctx.hasUI` / `ctx.mode === "tui"`, and binding without
+  // a `uiContext` leaves `hasUI` false, so no TUI component is installed.
+  await session.bindExtensions({
+    mode: "rpc",
+    onError:
+      options.onExtensionError ??
+      ((error) => {
+        process.stderr.write(
+          `pi-claude-shim: extension error (${error.extensionPath}) during ${error.event}: ${error.error}\n`,
+        );
+      }),
+  });
+
+  // `session_start` lets extensions restore their own persisted state, which
+  // can overwrite the mode the host selected: picc-permission-modes treats a
+  // session with `hasUI === false` as a headless child and falls back to
+  // "default", auto-rejecting every non-allow tool call. The host's choice has
+  // to win again here. Silent when that extension is absent, and a real failure
+  // is not fatal — a broken mode bridge must never keep the session from
+  // existing.
+  if (permissionMode !== undefined) {
+    try {
+      const ctx = session.extensionRunner?.createContext();
+      if (ctx) await applyHostModeIfPresent(eventBus, ctx, permissionMode);
+    } catch (error) {
+      process.stderr.write(
+        `pi-claude-shim: could not reapply permission mode ${permissionMode}: ${(error as Error).message}\n`,
+      );
+    }
   }
 }
 

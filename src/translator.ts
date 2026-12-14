@@ -859,6 +859,47 @@ export interface RunningTool {
  */
 export const TOOL_PROGRESS_INTERVAL_MS = 30_000;
 
+/**
+ * Real Claude Code's `isEnvTruthy` (`utils/envUtils.ts`): lowercase, trimmed,
+ * and one of `1` / `true` / `yes` / `on`. Kept in sync so a host that sets
+ * `CLAUDE_CODE_REMOTE=TRUE` behaves the same against the shim as against the
+ * real CLI.
+ */
+function isEnvTruthy(value: string | undefined): boolean {
+  if (!value) return false;
+  return ["1", "true", "yes", "on"].includes(value.toLowerCase().trim());
+}
+
+/**
+ * Whether `tool_progress` heartbeats may be emitted.
+ *
+ * Real Claude Code emits them ONLY for remote/container runs — the gate in
+ * `utils/queryHelpers.ts` skips the `bash_progress` branch entirely unless
+ * `CLAUDE_CODE_REMOTE` is truthy or `CLAUDE_CODE_CONTAINER_ID` is set:
+ *
+ * ```
+ * if (!isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
+ *     !process.env.CLAUDE_CODE_CONTAINER_ID) break
+ * ```
+ *
+ * This gate is load-bearing, not cosmetic. Hosts built before Claude Code
+ * introduced `tool_progress` do not know the type, and the failure is ugly:
+ * hapi ≤ 0.20.x passes it through `SDKToLogConverter`'s fail-open `default:`
+ * branch, wraps it as `{role:'agent', content:{type:'output', data}}`, finds no
+ * matching case in the web normalizer, and falls back to
+ * `safeStringify(record.content)` — so every heartbeat is rendered in the chat
+ * as a raw JSON envelope. A single long command then floods the thread with one
+ * blob per 30 s (tiann/hapi#1165, fixed in `6bddc9d0`).
+ *
+ * Emitting nothing when the host did not ask for heartbeats is both faithful to
+ * the real CLI and immune to that client bug.
+ */
+export function shouldEmitToolProgress(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return isEnvTruthy(env.CLAUDE_CODE_REMOTE) || Boolean(env.CLAUDE_CODE_CONTAINER_ID);
+}
+
 export function createTranslatorState(deps: TranslatorDeps): TranslatorState {
   const startedAtMs = Date.now();
 
@@ -1292,8 +1333,13 @@ function extractTaskId(partialResult: unknown): string | undefined {
  *
  * Called on a timer by the entry orchestrator. Returns the number of pings
  * emitted so the caller can decide whether to keep the timer alive.
+ *
+ * Gated on {@link shouldEmitToolProgress}: a host that never opted into
+ * heartbeats gets none, which is what the real CLI does. See that function for
+ * why emitting them unconditionally corrupts pre-0.21 hapi chats.
  */
 export function emitToolProgress(state: TranslatorState, now = Date.now()): number {
+  if (!shouldEmitToolProgress()) return 0;
   let emitted = 0;
   for (const tool of state.runningTools.values()) {
     const msg: SDKToolProgressMessage = {
@@ -1310,6 +1356,18 @@ export function emitToolProgress(state: TranslatorState, now = Date.now()): numb
     emitted += 1;
   }
   return emitted;
+}
+
+/**
+ * Clear the running-tool registry.
+ *
+ * Called when a run is abandoned (host interrupt, stdin close, signal). A tool
+ * still listed here would keep producing `tool_progress` pings for a call that
+ * will never settle, so the host would show a card that stays "running" until
+ * it gives up — the opposite of the liveness signal the pings exist to give.
+ */
+export function clearRunningTools(state: TranslatorState): void {
+  state.runningTools.clear();
 }
 
 /**

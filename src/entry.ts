@@ -43,6 +43,7 @@ import {
   type TranslatorState,
   TOOL_PROGRESS_INTERVAL_MS,
   classifyApiError,
+  clearRunningTools,
   clearTurnError,
   createTranslatorState,
   emitCompactBoundary,
@@ -55,6 +56,7 @@ import {
   handleAgentEvent as translateAgentEvent,
   handleClaudeInput,
   respondControlRequest,
+  shouldEmitToolProgress,
   type SDKMessageOut,
 } from "./translator.js";
 import { fromClaudeToolName } from "./tool-names.js";
@@ -107,6 +109,53 @@ export function computeGateOpen(
  * turn to unwind before giving up and exiting anyway.
  */
 export const EXIT_GRACE_MS = 10_000;
+
+/**
+ * Signals the shim handles so that a shutdown is *explained* rather than
+ * arriving at the host as a bare `exited with code null`.
+ *
+ * The default disposition of a Node process is to die on these signals
+ * immediately, before any output is flushed. A host that spawned the shim then
+ * sees `code null` — which is exactly the ambiguity this handler removes: it
+ * cannot distinguish "the OS OOM-killed me" from "a supervisor sent SIGTERM"
+ * from "the runner aborted the turn".
+ *
+ * `SIGKILL` is deliberately absent: it cannot be caught, so an OOM kill or a
+ * `kill -9` remains invisible from inside the process. Anything this handler
+ * reports is therefore a graceful shutdown, not a hard kill.
+ *
+ * Caveat on Windows: `child.kill('SIGTERM')` is emulated by TerminateProcess,
+ * which is not catchable, and Windows has no SIGHUP at all. There the handler
+ * still fires for a console Ctrl-C (Node synthesises SIGINT); everything else
+ * stays a hard kill. The hosts that reported this bug run Linux, where the
+ * normal POSIX path applies.
+ */
+export const HANDLED_SIGNALS: readonly HandledSignal[] =
+  process.platform === "win32"
+    ? ["SIGINT"]
+    : ["SIGINT", "SIGTERM", "SIGHUP"];
+export type HandledSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
+
+/** Standard `128 + n` shell convention for "terminated by signal n". */
+export const SIGNAL_NUMBERS: Record<HandledSignal, number> = {
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGTERM: 15,
+};
+
+/**
+ * The exit status to report for a signal-terminated session.
+ *
+ * Mirroring the shell convention (`128 + n`) rather than exiting 0 matters: a
+ * host that inspects the code can tell a clean teardown from a killed process,
+ * and `143` (SIGTERM) / `129` (SIGHUP) are exactly what real Claude Code exits
+ * with (`utils/gracefulShutdown.ts`). SIGINT uses 130 rather than Claude Code's
+ * 0 because it is the conventional Ctrl-C status and is more diagnostic here.
+ * Exported so the mapping can be unit-tested without raising a real signal.
+ */
+export function exitCodeForSignal(signal: HandledSignal): number {
+  return 128 + SIGNAL_NUMBERS[signal];
+}
 
 /**
  * The exit gate: may the process shut down yet?
@@ -449,6 +498,10 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
       pendingPermission.resolve({ behavior: "deny", message: "cancelled by client" });
     }
     pending.clear();
+    // Abandoned tool calls will never settle, so they must stop pinging: a
+    // `tool_progress` heartbeat for a call the host has already given up on
+    // keeps its card looking alive forever.
+    clearRunningTools(state);
     cancellationPromise = session?.abort().catch((error: unknown) => {
       process.stderr.write(`pi-claude-shim: abort failed: ${String(error)}\n`);
     }) ?? Promise.resolve();
@@ -798,14 +851,17 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
   });
 
   // 5b. Liveness pings for long-running tools. Real Claude Code emits
-  //     `tool_progress` every 30 s; without it a backgrounded `bash` or a slow
-  //     build is indistinguishable from a wedged session, because the host has
-  //     the `tool_use` and then silence until the tool finishes. The timer is
-  //     unref'd so it can never hold the process open on its own.
-  const toolProgressTimer = setInterval(() => {
-    emitToolProgress(state);
-  }, TOOL_PROGRESS_INTERVAL_MS);
-  toolProgressTimer.unref?.();
+  //     `tool_progress` every 30 s — but ONLY for remote/container runs, and
+  //     hosts built before that message type existed render it as raw JSON in
+  //     the chat (see `shouldEmitToolProgress`). So the timer is installed only
+  //     when the host advertised the capability via env, exactly like the real
+  //     CLI; otherwise it is never created at all.
+  const toolProgressTimer = shouldEmitToolProgress()
+    ? setInterval(() => {
+        emitToolProgress(state);
+      }, TOOL_PROGRESS_INTERVAL_MS)
+    : undefined;
+  toolProgressTimer?.unref?.();
 
   let stdinClosed = false;
   let stdinClosedAtMs = 0;
@@ -815,6 +871,52 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
     modeSync.close();
     modeLifetime.abort();
     void cancelActiveRun();
+  });
+
+  /**
+   * Signal-terminated shutdown state. Set once the first handled signal
+   * arrives; the exit gate then stops waiting for the agent and the final
+   * `result` reports an error, so the host settles the turn instead of leaving
+   * it spinning.
+   */
+  let receivedSignal: HandledSignal | undefined;
+
+  // A host killing the shim used to surface as `exited with code null` with no
+  // diagnostic: Node's default disposition runs no code, so nothing was
+  // flushed and nothing was logged. Handle the graceful signals, explain the
+  // death on stderr, and let the normal teardown below run.
+  //
+  // Registering a listener also *suppresses* Node's default termination, so a
+  // teardown that wedges would leave a process only SIGKILL could stop. A
+  // repeat signal therefore escalates to an immediate exit — the second Ctrl-C
+  // or supervisor retry must always work.
+  const onSignal = (signal: HandledSignal): void => {
+    if (receivedSignal !== undefined) {
+      process.stderr.write(
+        `pi-claude-shim: received ${signal} again; forcing exit ${exitCodeForSignal(signal)}\n`,
+      );
+      process.exit(exitCodeForSignal(signal));
+    }
+    receivedSignal = signal;
+    process.stderr.write(
+      `pi-claude-shim: received ${signal}; aborting the run and shutting down\n`,
+    );
+    // Unblock the exit gate, then abort so pi releases the in-flight tool. The
+    // grace clock starts now, not at zero: the abort needs a moment to unwind,
+    // and resolving the gate instantly would dispose the session underneath a
+    // still-running `abort()`.
+    stdinClosed = true;
+    stdinClosedAtMs = Date.now();
+    modeSync.close();
+    modeLifetime.abort();
+    void cancelActiveRun();
+    // Close stdin so the orchestrator's teardown path runs exactly once.
+    rl.close();
+  };
+  const signalHandlers = HANDLED_SIGNALS.map((signal) => {
+    const handler = (): void => onSignal(signal);
+    process.on(signal, handler);
+    return { signal, handler };
   });
 
   // 6. Keep the process alive until T3 closes stdin AND no turn is running.
@@ -843,8 +945,9 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
   });
 
   // 7. Final `result`. Every completed turn already emitted its own result
-  //    (step 4), so only fill the gap: a probe (session never built) or a run
-  //    that reached stdin-close without a completed `agent_end`.
+  //    (step 4), so only fill the gap: a probe (session never built), a run that
+  //    reached stdin-close without a completed `agent_end`, or a signalled
+  //    shutdown whose turn never produced one.
   const sRef = session as AgentSession | null;
   const stats =
     sRef && typeof sRef.getSessionStats === "function"
@@ -852,12 +955,19 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
       : undefined;
   if (turnResultsEmitted === 0) {
     const synthesis = synthesizeUsageAndCost(stats, state.emitter.startedAtMs, sessionModelId);
-    emitResult(state, synthesis, wireSessionId, runErrored, false);
+    // A signal-killed run did not finish: report `is_error` so the host settles
+    // the turn instead of waiting on a result that will never describe success.
+    emitResult(state, synthesis, wireSessionId, runErrored || receivedSignal !== undefined, false);
   }
 
   // 8. Cleanup. Tell extensions the session is ending before disposal so
   // picc-subagents can abort background/queued agents via session_shutdown.
-  clearInterval(toolProgressTimer);
+  if (toolProgressTimer !== undefined) clearInterval(toolProgressTimer);
+  // Drop the signal listeners: from here the normal teardown owns the exit, and
+  // a late signal must not re-enter it.
+  for (const { signal, handler } of signalHandlers) {
+    process.removeListener(signal, handler);
+  }
   rl.close();
   if (sRef) {
     try {
@@ -868,6 +978,12 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
     sRef.dispose();
   }
   void state;
+  if (receivedSignal !== undefined) {
+    process.stderr.write(
+      `pi-claude-shim: exiting ${exitCodeForSignal(receivedSignal)} after ${receivedSignal}\n`,
+    );
+    return exitCodeForSignal(receivedSignal);
+  }
   return 0;
 }
 

@@ -74,15 +74,23 @@ if (isCapabilityProbe(argv)) {
   runCapabilityProbe();
 } else {
   // ---- Slow path: load the pi-backed orchestrator ----
+  //
+  // The orchestrator returns the exit status as a VALUE (it never calls
+  // process.exit itself): `0` for a clean teardown, `1` for a setup failure,
+  // and `128 + n` when a handled signal ended the session (see
+  // `exitCodeForSignal`). Resolving the pending exit promise instead of
+  // calling `process.exit` lets Node flush any buffered stdout — a host that
+  // just received a terminal `result` must not lose it because we exited
+  // mid-write.
   const { runClaudeShim } = await import("./entry-slow.mjs");
   runClaudeShim(process.argv.slice(2)).then(
     (code) => {
-      process.exit(code ?? 0);
+      process.exitCode = code ?? 0;
     },
     (err) => {
       const msg = err instanceof Error ? err.stack || err.message : String(err);
       process.stderr.write(`pi-claude-shim: fatal: ${msg}\n`);
-      process.exit(1);
+      process.exitCode = 1;
     },
   );
 }

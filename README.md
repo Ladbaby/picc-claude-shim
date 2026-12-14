@@ -194,6 +194,10 @@ picc-claude-shim/
 - `--max-turns` is parsed but not enforced; the session runs as many turns as the agent decides.
 - Hook forwarder commands (the `hapi hook-forwarder` invocation Claude Code runs on SessionStart)
   are not triggered. Hosts tolerate this when `system/init` and the JSONL file are both present.
+- **Signal handling is only partial on Windows.** POSIX signals cannot be emulated there:
+  `child.kill('SIGTERM')` becomes an uncatchable `TerminateProcess`, and Windows has no `SIGHUP`.
+  Only a console Ctrl-C (`SIGINT`) runs the graceful path; anything else is a hard kill and still
+  surfaces to the host as `exited with code null`.
 
 ## Differences from Claude Code
 

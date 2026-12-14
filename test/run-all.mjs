@@ -25,6 +25,7 @@ const tests = [
   "extension-lifecycle.test.ts",
   "translator.test.ts",
   "translator-out.test.ts",
+  "tool-progress-gate.test.ts",
   "query-init.test.ts",
   "structured-output.test.ts",
   "session-resume.test.ts",

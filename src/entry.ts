@@ -19,6 +19,7 @@ import {
   createAgentSession,
   DefaultResourceLoader,
   getAgentDir,
+  getPackageDir,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -72,7 +73,9 @@ import { extractStructuredOutput } from "./structured-output.js";
 import { resolveSkillExpansion } from "./skills.js";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
+import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { getClaudeCodeVersion } from "./version.js";
 
 const PI_VERSION = `${getClaudeCodeVersion()} (Claude Code)`;
@@ -1005,6 +1008,104 @@ async function waitForAgentSettle(session: AgentSession): Promise<void> {
 // Pi session construction
 // =====================================================================
 
+/**
+ * Claude Code's default request timeout: `API_TIMEOUT_MS` in
+ * `services/api/client.ts`, 10 minutes.
+ */
+export const DEFAULT_API_TIMEOUT_MS = 600_000;
+
+/**
+ * How long Node may spend on one address-family connect attempt before trying
+ * the next. Node's default is 250 ms, which is short enough to abort valid
+ * connection attempts on high-latency routes (pi 1.4 raises it to 2 s in its
+ * own HTTP dispatcher for exactly this reason).
+ */
+export const AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS = 2_000;
+
+/**
+ * Resolve the provider request timeout the shim should use.
+ *
+ * Claude Code honours `API_TIMEOUT_MS` and otherwise waits 10 minutes. pi's
+ * default is 5 minutes (`httpIdleTimeoutMs`), so a slow provider response can
+ * time out under the shim while the real CLI would still be waiting — and the
+ * user sees `API Error: Request timed out.` plus pi's retry churn. Honouring
+ * the same env var closes the gap and gives users the same knob.
+ */
+export function resolveApiTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.API_TIMEOUT_MS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  return DEFAULT_API_TIMEOUT_MS;
+}
+
+interface PiHttpDispatcher {
+  applyHttpProxySettings?: (proxy: string | undefined) => void;
+  configureHttpDispatcher?: (timeoutMs?: number) => void;
+}
+
+/**
+ * Load pi's HTTP-dispatcher helpers from pi's own install.
+ *
+ * pi's `exports` map does not expose `dist/core/*`, so the module is imported
+ * by absolute file URL built from `getPackageDir()` rather than by specifier.
+ * Any failure yields `{}` — a pi build without the module must not stop the
+ * shim from running.
+ */
+async function loadPiHttpDispatcher(): Promise<PiHttpDispatcher> {
+  try {
+    const url = pathToFileURL(
+      join(getPackageDir(), "dist", "core", "http-dispatcher.js"),
+    ).href;
+    const mod = (await import(url)) as PiHttpDispatcher;
+    return mod;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Configure pi's HTTP stack the way pi's own entrypoints do.
+ *
+ * pi's `main.js` / `rpc-entry.js` call `applyHttpProxySettings()` and
+ * `configureHttpDispatcher()` at startup, installing an undici
+ * `EnvHttpProxyAgent` as the global dispatcher (honouring `HTTP_PROXY` /
+ * `HTTPS_PROXY` / `NO_PROXY`) with `bodyTimeout`/`headersTimeout` bound to the
+ * idle timeout, and — on pi ≥ 1.4 — a 2 s
+ * `autoSelectFamilyAttemptTimeout` instead of Node's 250 ms default. This shim
+ * imports pi as a library in its own process, so none of that runs: every
+ * provider request went out through Node's bare global fetch, proxies ignored
+ * and Node's aggressive per-address connect timeout in force.
+ */
+export async function configurePiHttpStack(
+  pi: PiHttpDispatcher,
+  httpProxy: string | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  try {
+    pi.applyHttpProxySettings?.(httpProxy);
+    pi.configureHttpDispatcher?.(timeoutMs);
+  } catch (e) {
+    process.stderr.write(
+      `pi-claude-shim: could not configure the HTTP dispatcher: ${(e as Error).message}\n`,
+    );
+  }
+  // pi < 1.4 does not pass `autoSelectFamilyAttemptTimeout` to undici, so
+  // Node's 250 ms per-address connect budget is still in force there: on a
+  // dual-stack host where one family black-holes, a connection attempt can
+  // die before the other address is even tried, surfacing as
+  // `API Error: Request timed out.`. Raising Node's own default fixes it for
+  // every dispatcher, including the one just installed.
+  try {
+    setDefaultAutoSelectFamilyAttemptTimeout(AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS);
+  } catch {
+    // Older Node without the setter — the dispatcher's own option still applies.
+  }
+}
+
 type Result<T> = { ok: true; value: T } | { ok: false; error: string };
 
 interface SessionRuntime {
@@ -1037,6 +1138,34 @@ async function buildPiSession(
       error: `failed to load settings: ${(e as Error).message}`,
     };
   }
+
+  // Request timeout parity with Claude Code. pi's default is 5 minutes and it
+  // reads the timeout from settings at stream time, so overriding here covers
+  // both the per-request SDK timeout and pi's own idle timeout. Only the
+  // timeout keys are overridden: a user's own `retry.maxRetries` /
+  // `retry.baseDelayMs` / `retry.provider.maxRetries` stay in force.
+  const apiTimeoutMs = resolveApiTimeoutMs();
+  try {
+    const existingRetry = settingsManager.getProviderRetrySettings();
+    settingsManager.applyOverrides({
+      httpIdleTimeoutMs: apiTimeoutMs,
+      retry: {
+        ...settingsManager.getRetrySettings(),
+        provider: { ...existingRetry, timeoutMs: apiTimeoutMs },
+      },
+    });
+  } catch (e) {
+    process.stderr.write(
+      `pi-claude-shim: could not apply timeout overrides: ${(e as Error).message}\n`,
+    );
+  }
+  // pi's entrypoints install the proxy-aware undici dispatcher; a library
+  // embed does not, so do it here (see `configurePiHttpStack`).
+  await configurePiHttpStack(
+    await loadPiHttpDispatcher(),
+    settingsManager.getGlobalSettings().httpProxy,
+    apiTimeoutMs,
+  );
 
   const eventBus = createEventBus();
   if (planHost) {

@@ -26,6 +26,8 @@ const tests = [
   "translator.test.ts",
   "translator-out.test.ts",
   "tool-progress-gate.test.ts",
+  "error-visibility.test.ts",
+  "api-timeout.test.ts",
   "query-init.test.ts",
   "structured-output.test.ts",
   "session-resume.test.ts",

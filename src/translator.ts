@@ -156,23 +156,29 @@ export interface SDKAssistantMessage {
 }
 
 /**
- * A `system` message announcing a provider retry. hapi renders these as the
- * "retrying" card (`web/src/chat/normalizeAgent.ts`), so this is the only
- * chat-visible signal a host gets while pi backs off between attempts.
+ * A `system` message announcing a provider retry. Mirrors Claude Code's
+ * `SDKAPIRetryMessageSchema` (`entrypoints/sdk/coreSchemas.ts`), which is the
+ * wire form of the CLI's internal `system/api_error` retry record
+ * (`QueryEngine.ts` maps `subtype:"api_error"` → `subtype:"api_retry"`).
+ *
+ * This is what the real CLI emits while it backs off between attempts. hapi's
+ * chat visibility allowlist hides every `system` subtype except `api_error`,
+ * so retries stay out of the transcript, exactly as they do with Claude Code.
+ * The terminal failure is surfaced separately as an `isApiErrorMessage`
+ * assistant message.
  */
-export interface SDKSystemApiError {
+export interface SDKSystemApiRetry {
   type: "system";
-  subtype: "api_error";
+  subtype: "api_retry";
   session_id: string;
   uuid: string;
   /** 1-based retry counter. */
-  retryAttempt: number;
-  maxRetries: number;
+  attempt: number;
+  max_retries: number;
+  retry_delay_ms: number;
+  /** HTTP status of the failed response, or null for connection errors/timeouts. */
+  error_status: number | null;
   error: ApiErrorKind;
-  /** Raw provider text, for hosts that show detail. */
-  errorMessage?: string;
-  /** True on the terminal message of a failed retry sequence. */
-  retryFailed?: boolean;
 }
 
 export type AssistantContentBlock =
@@ -290,7 +296,7 @@ export interface SDKToolProgressMessage {
 
 export type SDKMessageOut =
   | SDKSystemMessage
-  | SDKSystemApiError
+  | SDKSystemApiRetry
   | SDKCompactBoundaryMessage
   | SDKAssistantMessage
   | SDKUserMessage
@@ -408,6 +414,14 @@ export function toClaudeStopReason(
 export const API_ERROR_MESSAGE_PREFIX = "API Error";
 
 /**
+ * Claude Code's text for a request that hit the client-side API timeout
+ * (`API_TIMEOUT_ERROR_MESSAGE` in `services/api/errors.ts`). It is emitted
+ * WITHOUT the `API Error:` prefix, and its error category is `unknown` — the
+ * real CLI special-cases this exact string when rendering.
+ */
+export const API_TIMEOUT_ERROR_MESSAGE = "Request timed out";
+
+/**
  * Clear the per-turn failure latch. Call at the start of every host turn
  * (including `/compact`) so one failed turn cannot mark later turn's results
  * as errors.
@@ -451,6 +465,26 @@ export function classifyApiError(message: string): ApiErrorKind {
 export function formatApiErrorMessage(errorMessage: string): string {
   const trimmed = errorMessage.trim();
   return trimmed.length > 0 ? `${API_ERROR_MESSAGE_PREFIX}: ${trimmed}` : `${API_ERROR_MESSAGE_PREFIX}: unknown error`;
+}
+
+/**
+ * Render the text block for a failed assistant message with Claude Code's
+ * special cases applied. A client-side API timeout is the one error the CLI
+ * shows bare (`Request timed out`), because its renderer matches that exact
+ * string; every other failure gets the `API Error: …` prefix.
+ */
+export function formatApiErrorText(errorMessage: string): string {
+  if (/^request timed out\.?$/i.test(errorMessage.trim())) {
+    return API_TIMEOUT_ERROR_MESSAGE;
+  }
+  return formatApiErrorMessage(errorMessage);
+}
+
+/** Extract the HTTP status from a provider error string, if it names one. */
+export function extractApiErrorStatus(errorMessage: string): number | null {
+  const match = /(?:^|\D)([45]\d{2})(?:\D|$)/.exec(errorMessage);
+  if (!match) return null;
+  return Number(match[1]);
 }
 
 /**
@@ -834,13 +868,21 @@ export interface TranslatorState {
   /** A wire query spans retries and model turns until final settlement. */
   queryActive: boolean;
   numTurns: number;
-  /**
-   * How many retry attempts pi said it would make. `auto_retry_end` does not
-   * carry `maxAttempts`, so we remember it to render "attempt N of M".
-   */
-  retryMaxAttempts?: number;
   /** Running tool calls, keyed by tool-call id, for `tool_progress` pings. */
   runningTools: Map<string, RunningTool>;
+  /**
+   * A failed provider attempt held back until we know whether pi will retry.
+   *
+   * pi emits `message_end` with `stopReason: "error"` for EVERY failed attempt,
+   * then decides to retry (`auto_retry_start`) or to give up. Claude Code does
+   * the opposite: a retryable failure only produces a `system/api_retry`
+   * (invisible in chat), and the terminal failure produces the single
+   * `isApiErrorMessage` assistant message. Emitting each attempt painted an
+   * error card per retry in hosts that render assistant errors, so the failed
+   * message is buffered here and either dropped (a retry followed, or a later
+   * attempt succeeded) or emitted once at `agent_settled`.
+   */
+  pendingFailure?: SDKAssistantMessage;
 }
 
 /** Bookkeeping for a tool call that has started and not yet ended. */
@@ -1012,6 +1054,8 @@ export function handleAgentEvent(
   switch (event.type) {
     case "agent_start":
       // Starts a wire query only if the previous one has fully settled.
+      // A held-back failure from a previous run is stale by definition.
+      state.pendingFailure = undefined;
       emitQueryInit(state, state.emitter.sessionId, deps);
       return undefined;
 
@@ -1159,7 +1203,7 @@ export function handleAgentEvent(
       // lifecycle event whose `errorMessage` is an abort reason, not an API
       // error, so it keeps the empty-content path.
       const failed = assistant.stopReason === "error";
-      const failureText = failed ? formatApiErrorMessage(assistant.errorMessage ?? "") : undefined;
+      const failureText = failed ? formatApiErrorText(assistant.errorMessage ?? "") : undefined;
       if (failureText !== undefined) {
         content.length = 0;
         content.push({ type: "text", text: failureText });
@@ -1195,59 +1239,78 @@ export function handleAgentEvent(
         assistantMsg.error = classifyApiError(assistant.errorMessage ?? "");
         // Latch it for the turn's `result`: the error message may be the last
         // thing that happens, and a host reading only `result` must still see
-        // `is_error: true`.
+        // `is_error: true`. Cleared when a later attempt succeeds.
         state.emitter.errored = true;
         state.emitter.apiError = assistantMsg.error;
+        // Hold the message back: if pi retries, `auto_retry_start` discards it
+        // and only the terminal failure is shown (see `pendingFailure`).
+        state.pendingFailure = assistantMsg;
       } else {
         // The provider recovered (a retry succeeded). Clearing the latch here
         // keeps the *latest* provider call authoritative, so a turn that had
-        // one failed attempt and then succeeded reports success.
+        // one failed attempt and then succeeded reports success — and the
+        // failed attempt's message must never surface.
         clearTurnError(state);
+        state.pendingFailure = undefined;
+        state.emitter.emit(assistantMsg);
+        state.emitter.lastFlushedText = content
+          .filter((b) => b.type === "text")
+          .map((b) => (b as { text: string }).text)
+          .join("");
       }
-      state.emitter.emit(assistantMsg);
-      state.emitter.lastFlushedText = content
-        .filter((b) => b.type === "text")
-        .map((b) => (b as { text: string }).text)
-        .join("");
       state.bufs.delete(String(message.timestamp));
+      return undefined;
+    }
+
+    case "agent_settled": {
+      // The run is over (pi emits this once per prompt, after every retry and
+      // compaction). Any failure still held back is the terminal one: surface
+      // it exactly once, like Claude Code's final API-error assistant message.
+      if (state.pendingFailure !== undefined) {
+        const failedMsg = state.pendingFailure;
+        state.pendingFailure = undefined;
+        state.emitter.emit(failedMsg);
+        const text = failedMsg.message.content.find(
+          (b) => b.type === "text",
+        ) as { text?: string } | undefined;
+        state.emitter.lastFlushedText = text?.text ?? "";
+      }
       return undefined;
     }
 
     case "auto_retry_start":
     case "auto_retry_end": {
-      // pi retries a failed provider call internally (3 attempts by default).
-      // Without translating these the host sees nothing until the retries are
-      // exhausted — a silent multi-second stall. hapi's chat reducer renders
-      // `system/api_error` as a retry card, so this is the visible channel.
+      // pi retries a failed provider call internally (3 attempts by default),
+      // re-emitting the failed assistant message each time. The real CLI maps
+      // its internal `system/api_error` retry record to the wire
+      // `system/api_retry` (`QueryEngine.ts`), which hosts do not render in
+      // chat; the user only sees the terminal failure assistant message. We
+      // follow that mapping so a normal retry does not paint an error card per
+      // attempt in hosts that render `system/api_error`.
       //
       // `auto_retry_end` also fires with `success: true` when a later attempt
       // recovered; that is not an error, so it emits nothing (the successful
       // assistant message that triggered it is the visible signal).
-      const failed = event.type === "auto_retry_end" && !event.success;
-      // `auto_retry_end` carries no maxAttempts, so read the remembered value
-      // BEFORE this transition clears it.
-      const maxRetries = event.type === "auto_retry_start"
-        ? event.maxAttempts
-        : (state.retryMaxAttempts ?? event.attempt);
-      state.retryMaxAttempts = event.type === "auto_retry_start" ? event.maxAttempts : undefined;
-      if (event.type === "auto_retry_end" && event.success) return undefined;
-      const errorMessage = event.type === "auto_retry_start"
-        ? event.errorMessage
-        : event.finalError ?? "";
-      const payload: SDKSystemApiError = {
+      if (event.type === "auto_retry_end") {
+        return undefined;
+      }
+      // A retry is coming: the failure that triggered it is not terminal, so
+      // drop the held message. Only the exhausted sequence shows an error.
+      state.pendingFailure = undefined;
+      const retry: SDKSystemApiRetry = {
         type: "system",
-        subtype: "api_error",
+        subtype: "api_retry",
         session_id: state.emitter.sessionId,
         uuid: randomUUID(),
-        retryAttempt: event.attempt,
-        maxRetries,
-        error: classifyApiError(errorMessage),
-        errorMessage,
+        attempt: event.attempt,
+        max_retries: event.maxAttempts,
+        retry_delay_ms: event.delayMs,
+        error_status: extractApiErrorStatus(event.errorMessage),
+        error: classifyApiError(event.errorMessage),
       };
-      if (failed) payload.retryFailed = true;
-      state.emitter.emit(payload);
-      state.emitter.apiError = classifyApiError(errorMessage);
-      if (failed) state.emitter.errored = true;
+      state.emitter.emit(retry);
+      state.emitter.apiError = retry.error;
+      state.emitter.errored = true;
       return undefined;
     }
 
@@ -1393,8 +1456,24 @@ interface CustomMessageLike {
  * transcript, and it gives the model something to react to on its next turn.
  * `customType`/`details` ride along so a host that cares (or a test) can tell
  * an extension notice from a real user turn.
+ *
+ * Visibility follows pi's own rule: `display: true` is user-facing (a
+ * background task completion, an auto-mode decision); anything else is a
+ * model-only injection (the picc-tasks reminder, plan-mode re-entry text).
+ * pi's interactive UI renders custom messages only when `display` is truthy
+ * (`modes/interactive/interactive-mode.js`).
+ *
+ * A model-only injection is NOT sent to the host at all. The model already has
+ * it — pi delivered it into the agent's context when the extension called
+ * `pi.sendMessage`, and this shim's stdout is only a display feed for the host.
+ * Claude Code's own wire form for such turns is a `user` message flagged
+ * `isSynthetic: true`, but that only hides them on hapi ≥ 0.25.2
+ * (`sdkToLogConverter.ts` maps it to `isMeta`); earlier hosts ignore the field
+ * and would render the injected text as if the human had typed it. Omitting the
+ * message is the only form that stays hidden on every host version.
  */
 export function emitExtensionMessage(state: TranslatorState, message: CustomMessageLike): void {
+  if (message.display !== true) return;
   const text = typeof message.content === "string"
     ? message.content
     : Array.isArray(message.content)

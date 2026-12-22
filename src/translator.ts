@@ -871,6 +871,17 @@ export interface TranslatorState {
   /** Running tool calls, keyed by tool-call id, for `tool_progress` pings. */
   runningTools: Map<string, RunningTool>;
   /**
+   * `tool_use` inputs exactly as they were streamed in the assistant message,
+   * keyed by tool-call id.
+   *
+   * The host matches a `can_use_tool` prompt to its `tool_use` block by deep
+   * equality of name+input (hapi: `permissionHandler.resolveToolCallId`), but
+   * pi's `tool_call` hook hands the extension *validated* args (coerced
+   * primitives, dropped optional nulls). Echoing the raw streamed input keeps
+   * that match exact.
+   */
+  toolUseInputs: Map<string, Record<string, unknown>>;
+  /**
    * A failed provider attempt held back until we know whether pi will retry.
    *
    * pi emits `message_end` with `stopReason: "error"` for EVERY failed attempt,
@@ -968,6 +979,7 @@ export function createTranslatorState(deps: TranslatorDeps): TranslatorState {
     queryActive: false,
     numTurns: 0,
     runningTools: new Map(),
+    toolUseInputs: new Map(),
   };
 }
 
@@ -1191,6 +1203,11 @@ export function handleAgentEvent(
       const buf = state.bufs.get(String(message.timestamp));
       if (!buf) return undefined;
       const content = flushAssistantBuffer(buf);
+      // Remember each `tool_use` input exactly as streamed so a host permission
+      // prompt can echo the same bytes; the host pairs them by deep equality.
+      for (const block of content) {
+        if (block.type === "tool_use") state.toolUseInputs.set(block.id, block.input);
+      }
       const assistant = message as unknown as AssistantMessage;
       // A failed provider call arrives as an assistant message with an empty
       // `content` and the reason in `errorMessage`. Rendering that as an empty
@@ -1318,6 +1335,7 @@ export function handleAgentEvent(
       // The tool is done: stop pinging it. (The result message below is what
       // actually settles the host's card.)
       state.runningTools.delete(event.toolCallId);
+      state.toolUseInputs.delete(event.toolCallId);
       // Claude stream-json represents a completed tool execution as a user
       // message containing a `tool_result` block. hapi's timeline reducer
       // matches this block's tool_use_id to the prior assistant `tool_use`
@@ -1431,6 +1449,7 @@ export function emitToolProgress(state: TranslatorState, now = Date.now()): numb
  */
 export function clearRunningTools(state: TranslatorState): void {
   state.runningTools.clear();
+  state.toolUseInputs.clear();
 }
 
 /**

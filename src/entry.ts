@@ -66,7 +66,7 @@ import {
   type AskAnswers,
   type AskUserQuestionHost,
 } from "./ask-user-question.js";
-import { requestHostTool, type HostDecision } from "./host-tools.js";
+import { createPermissionHost, requestHostTool, type HostDecision } from "./host-tools.js";
 import { applyHostMode, applyHostModeIfPresent, PermissionModeSync } from "./permission-mode-sync.js";
 import { synthesizeUsageAndCost } from "./cost.js";
 import { extractStructuredOutput } from "./structured-output.js";
@@ -421,6 +421,11 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
   const modeSync = new PermissionModeSync(opts.permissionMode ?? "default");
   const modeLifetime = new AbortController();
   const gateOpen = () => computeGateOpen(opts.permissionPromptTool, modeSync.mode);
+  // A host only owns permission prompts when it asked for the stdio prompt
+  // protocol. Without that flag there is nobody to answer a `can_use_tool`
+  // request, so the extension must keep failing closed instead of delegating
+  // into a round-trip that would hang forever.
+  const hasPermissionHost = opts.permissionPromptTool === "stdio";
   // Claude Code's --allowedTools is a pre-approval rule list. Keep this
   // separate from pi's active-tool selection, which is handled when the
   // session is constructed below.
@@ -656,7 +661,12 @@ async function runStreamJson(opts: ClaudeShimOptions, cwd: string): Promise<numb
             return { answers: answers as AskAnswers };
           },
         }, (toolName, toolCallId, input, signal) =>
-          requestHostTool(state, pending, toolName, toolCallId, input, signal));
+          requestHostTool(state, pending, toolName, toolCallId, input, signal),
+        // The host permission channel: pi extensions (picc-permission-modes)
+        // delegate "ask" decisions here when the session has no UI. Emits a
+        // real `can_use_tool` control_request so a host that owns permissions
+        // (hapi's canCallTool emulating Yolo/acceptEdits) can answer it.
+        hasPermissionHost ? createPermissionHost(state, pending) : undefined);
         if (!buildResult.ok) throw new Error(buildResult.error);
         const s = buildResult.value.session;
         session = s;
@@ -1122,6 +1132,9 @@ async function buildPiSession(
   planHost?: (
     toolName: string, toolCallId: string, input: Record<string, unknown>, signal?: AbortSignal,
   ) => Promise<HostDecision>,
+  permissionHost?: (
+    toolName: string, toolCallId: string | undefined, input: Record<string, unknown>, signal?: AbortSignal,
+  ) => Promise<HostDecision>,
 ): Promise<Result<SessionRuntime>> {
   const agentDir = getAgentDir();
   let settingsManager;
@@ -1181,6 +1194,25 @@ async function buildPiSession(
       };
       request.handled = true;
       void planHost(request.toolName, request.toolCallId, request.input, request.signal)
+        .then(request.respond, (error: unknown) => request.respond({ behavior: "deny", message: String(error) }));
+    });
+  }
+  if (permissionHost) {
+    // Same in-process contract for ordinary tool calls. The extension emits
+    // this when a headless session would otherwise auto-deny an "ask"
+    // decision; the host answers via its `can_use_tool` channel (hapi's
+    // canCallTool, or the SDK's canUseTool callback).
+    eventBus.on("picc:permission-host:ask", (data) => {
+      const request = data as {
+        toolName: string;
+        toolCallId?: string;
+        input: Record<string, unknown>;
+        signal?: AbortSignal;
+        handled: boolean;
+        respond: (decision: HostDecision) => void;
+      };
+      request.handled = true;
+      void permissionHost(request.toolName, request.toolCallId, request.input, request.signal)
         .then(request.respond, (error: unknown) => request.respond({ behavior: "deny", message: String(error) }));
     });
   }
@@ -1273,6 +1305,7 @@ async function buildPiSession(
     const { session } = await createAgentSession(createOpts);
     await bindSessionToHost(session, eventBus, {
       planHost: planHost !== undefined,
+      permissionHost: permissionHost !== undefined,
       ...(opts.permissionMode !== undefined ? { permissionMode: opts.permissionMode } : {}),
     });
 
@@ -1312,19 +1345,29 @@ export async function bindSessionToHost(
   options: {
     /** Register the plan-host capability probe for this session. */
     planHost: boolean;
+    /** Register the permission-host capability probe (can_use_tool channel). */
+    permissionHost?: boolean;
     /** Host-selected permission mode to reassert after `session_start`. */
     permissionMode?: ClaudePermissionMode;
     /** Sink for `bindExtensions` errors; defaults to stderr. */
     onExtensionError?: (error: { extensionPath: string; event: string; error: string }) => void;
   },
 ): Promise<void> {
-  const { planHost, permissionMode } = options;
+  const { planHost, permissionMode, permissionHost } = options;
   // The capability probe must answer before anything drives a permission mode
   // through the host bridge: `bindExtensions` below emits `session_start`,
   // whose handlers consult it (picc-permission-modes answers a mode request
   // only for a session the host advertises as reachable).
   if (planHost) {
     eventBus.on("picc:plan-host:capability", (data) => {
+      const probe = data as { sessionId: string; available: boolean };
+      if (probe.sessionId === session.sessionId) probe.available = true;
+    });
+  }
+  if (permissionHost) {
+    // Advertise the host permission channel so picc-permission-modes delegates
+    // "ask" decisions to the host instead of auto-denying a headless session.
+    eventBus.on("picc:permission-host:ask-capability", (data) => {
       const probe = data as { sessionId: string; available: boolean };
       if (probe.sessionId === session.sessionId) probe.available = true;
     });
